@@ -1,0 +1,586 @@
+---
+title: "Forestry data"
+author: "Yusuf Kiwanuka"
+date: "2026-01-26"
+output: html_document
+---
+
+```{r}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+
+suppressPackageStartupMessages({
+library(ggplot2)
+library(sf)
+library(spdep)
+library(tigris)
+library(DT)
+library(rFIA)
+library(tidyverse)
+library(FIESTA)
+library(devtools)
+library(igraph)
+library(sf)
+library(ClustArea)   #### Professor Xin Wang Package for the Cluster , Spatial effects model
+library(terra)
+  ### Libraries to obtain CDL data 
+library(CropScapeR)
+  ####
+library(dplyr)
+library(sae)  
+
+  
+})
+
+#install_github("wangx23/ClustArea")
+
+#options(timeout=3600)
+
+#db_states <- getFIA(states = "CA", dir = "data/CA",
+#             nCores = 4)
+
+```
+
+
+## Reading the data from the FIA 
+### Getting the y Variable and the sampling variance ( Number of Trees Per Acre) Concentration is on 2021
+```{r}
+#db_ca <- readFIA(dir = "data/CA")
+db_ca <- readFIA(
+  dir = "~/Machine_Learning_projects/Forestry Project Research/data/CA"
+)
+
+tpa_county  <- tpa(db = db_ca, 
+             treeType = "live",
+             treeDomain =  DIA > 1,
+             grpBy = c("STATECD","COUNTYCD"),
+             variance = TRUE)%>%
+  dplyr::filter(YEAR ==2021)
+
+```
+
+### Checking number of rows and summary 
+
+```{r}
+nrow(tpa_county)      
+summary(tpa_county$TPA)
+
+```
+### confirming the number of tables inside the Database for California
+
+```{r}
+summary(db_ca)
+```
+
+### Auxillary Variables using Fiesta 
+
+```{r}
+datplt <- DBgetCSV("PLOT","CA")
+cond <- DBgetCSV("COND", "CA")
+```
+```{r}
+summary(datplt$INVYR)
+
+```
+
+```{r}
+colnames(cond)
+```
+
+
+```{r}
+datplt1 <- datplt %>% filter(INVYR >=2010, STATECD!=2) %>%
+  mutate(PLT_CN = CN)
+
+cond1 <- cond %>% filter(INVYR>=2010,STATECD!=2)%>%
+  dplyr::select(PLT_CN, INVYR, STATECD,UNITCD,COUNTYCD,COND_STATUS_CD, FORTYPCD)
+
+cond_xy <- cond1 %>%
+  left_join(datplt1)
+
+cond_plot <- cond_xy %>% 
+  dplyr::select(PLT_CN, INVYR, STATECD,
+                UNITCD, COUNTYCD, COND_STATUS_CD, FORTYPCD, LAT, LON) %>%
+  mutate(forest = case_when(COND_STATUS_CD == 1 ~ 1,
+                            COND_STATUS_CD!=1 ~0)) %>%
+  group_by(PLT_CN, LAT, LON,INVYR, STATECD,COUNTYCD) %>% 
+  summarise(forest = 1*(mean(forest)>0))
+
+```
+
+##### Let us look at only 2021
+
+```{r}
+cond_plot_21 <- cond_plot %>% filter( INVYR == 2021)
+
+```
+
+
+```{r}
+head(cond_plot_21,15)
+
+```
+
+
+#### Formation of the CDL Data 
+
+```{r}
+
+### Adding character beore the fips and after so that they look the same as that of 
+ca_fips <- sprintf("06%03d", seq(1, 115, by = 2))
+
+# Create a blank table to store our results
+ca_cdl_results <- data.frame(fips = ca_fips, forest_prop = NA)
+
+```
+
+
+
+```{r}
+# https://www.rdocumentation.org/packages/CropScapeR/versions/1.0.1
+
+
+for (i in 1:length(ca_fips)) {
+  message(paste("Processing County:", ca_fips[i]))
+  
+  try({
+    county_cdl <- GetCDLData(aoi = ca_fips[i], year = 2021, type = "f")
+    r <- rast(county_cdl)
+    r[r == 0] <- NA  # Set background pixels to NA so they aren't counted
+    
+    ###1 Acre \(\approx \) 45 pixels: A 30m x 30m pixel is 900 square meters, which is approximately 0.222 acres. Therefore, 1 acre is roughly equal to 4.5 to 4.6 pixels. ### i need to add this
+    
+    #Create Binary Forest Mask (1 = Tree-capable, 0 = Other) ### same idea as the way you had masked 
+    ## the previous plots to find out if it has trees or not 
+    # 141: Deciduous Forest. 142: Evergreen Forest. 143: Mixed Forest. shrubs added at 152
+    forest_mask <- r %in% c(141, 142, 143, 152)
+    
+    # Calculate Proportion
+    # freq() returns a table of counts for 0 and 1 to get the pixels of forested vs not forested
+    counts <- freq(forest_mask)
+    
+    
+    
+    f_pixels <- counts$count[counts$value == 1]
+    total_pixels <- sum(counts$count)
+    
+    # Store result
+    ca_cdl_results$forest_prop[i] <- f_pixels / total_pixels
+    
+  }, silent = TRUE)
+}
+
+```
+### Saving the Ca_cdl_results
+
+```{r}
+
+saveRDS(ca_cdl_results, "ca_cdl_results.rds")
+
+```
+
+#### checking for summary of the forest proportion data 
+
+```{r}
+summary(ca_cdl_results)
+```
+### Extra check for the ca_cdl data 
+
+```{r}
+head(ca_cdl_results,10)
+
+```
+
+
+
+```{r}
+tpa_county <- tpa_county %>%
+  mutate(fips = paste0("06", sprintf("%03d", COUNTYCD)))
+
+head(tpa_county[, c("fips", "TPA", "TPA_VAR")])
+
+```
+
+
+```{R}
+final_data <- merge(tpa_county, ca_cdl_results, by = "fips")
+```
+
+
+## Sanity Check for missing values in the final data bases 
+```{r}
+sum(is.na(final_data$TPA))
+sum(is.na(final_data$forest_prop))
+sum(is.na(final_data$TPA_VAR))
+
+```
+# Run the Fay-Herriot Model
+
+```{R}
+
+result_model <- mseFH(
+  formula   = TPA ~ forest_prop,   #  y ~ x
+  vardir    = TPA_VAR,             # The sampling variance column from rFIA
+  method    = "REML",             
+  data      = final_data,      # Your merged data frame
+  MAXITER   = 100,
+  PRECISION = 10^(-4),
+  B         = 0
+)
+
+final_data$SAE_TPA <- result_model$eblup
+
+```
+
+
+
+### Checking the MSE range for the Classic Fay
+
+```{r}
+FH_MSE <-mod_FH$mse
+FH_CV <- FH_CV <- (sqrt(FH_MSE) / mod_FH$est$eblup) * 100
+FH_MSE
+
+```
+
+
+
+
+```{r}
+str(result_model)
+
+```
+
+
+```{r}
+tau2_est <- result_model$est$fit$refvar 
+tau_est  <- sqrt(tau2_est)            
+
+tau_est
+
+```
+
+
+### Classic Fay Herriot Estimates 
+### They is a slight improvement in the Cofficient of variation
+
+```{r}
+summary_df <- data.frame(
+  GEOID     = final_data$fips,
+  TPA_Direct = round(final_data$TPA, 2),
+  FH_EBLUP  = round(mod_FH$est$eblup, 2),
+  Dir_CV    = round((sqrt(final_data$TPA_VAR) / final_data$TPA) * 100, 2),
+  FH_CV     = round(FH_CV, 2),
+  FH_MSE    = round(FH_MSE, 2),
+  FH_RMSE    = round(sqrt(FH_MSE), 2)
+)
+
+#head(summary_df,10)
+
+datatable(summary_df, rownames = FALSE, options = list(
+    pageLength = 10,
+    autoWidth = TRUE)
+)
+
+```
+
+
+
+```{r}
+
+ggplot(summary_df, aes(x = Dir_CV, y = FH_CV)) +
+  geom_point(size = 2,alpha = 0.75,color = "steelblue"
+    ) + geom_abline(intercept = 0,slope = 1, linetype = "dashed",linewidth = 1,color = "red"
+  ) + labs(
+    title = "Direct vs Classic Fay–Herriot",
+    x = "Direct CV (%)",
+    y = "Fay–Herriot CV (%)"
+  ) +
+  theme_minimal(base_size = 13)
+
+```
+
+
+#### Spatial Fay Harriot
+
+
+```{r}
+#library(sf)
+#library(spdep)
+#library(tigris)
+
+##Not necessary at this stage
+#ca_counties <- st_read("ca_counties.shp")
+
+#### Intial county neighbors
+
+ca_shape <- counties(state = "06", cb = TRUE) %>%
+  mutate(fips = paste0(STATEFP, COUNTYFP)) %>%
+  arrange(fips)
+#### or you can left join 
+final_data <- final_data %>% arrange(fips)
+
+nb <- poly2nb(ca_shape)
+listw <- nb2listw(nb, style = "W", zero.policy = TRUE)
+W_matrix <- listw2mat(listw)
+
+
+```
+
+
+### some of the counties might not be in the TPA data like San Franscico hence i filter them out and make it even 
+```{r}
+
+ca_shape_filtered <- ca_shape %>%
+  filter(fips %in% final_data$fips) %>%
+  arrange(fips) 
+
+# Arrange your data in the exact same order
+final_data <- final_data %>%
+  arrange(fips)
+
+nrow(ca_shape_filtered)
+nrow(final_data)
+
+```
+
+
+#### Build neighbors ONLY for the counties we are actually modeling
+
+```{r}
+nb <- poly2nb(ca_shape_filtered)
+
+# zero.policy = TRUE allows the model to run even if a county has no neighbors.
+listw <- nb2listw(nb, style = "W", zero.policy = TRUE)
+W_matrix <- listw2mat(listw)
+
+mod_SFH <- mseSFH(
+  formula   = TPA ~ forest_prop, 
+  vardir    = TPA_VAR, 
+  proxmat   = W_matrix,
+  method    = "REML", 
+  data      = final_data
+)
+
+```
+
+### Orange county has a very small sampling variance hence making the D_i almost zero
+### Thus it will have no MSE and RMSE
+
+```{r}
+final_data[final_data$fips == "06059", ]
+
+```
+
+##### Spatial Summary Df 
+
+```{R}
+
+summary_df_spatial <- data.frame(
+  GEOID      = final_data$fips,
+  TPA_Direct = final_data$TPA,
+  Dir_CV    = round((sqrt(final_data$TPA_VAR) / final_data$TPA) * 100, 2),
+  SFH_EBLUP  = round(mod_SFH$est$eblup, 2),
+  SFH_RMSE   = round(sqrt(mod_SFH$mse), 2),
+  SFH_CV     = round((sqrt(mod_SFH$mse) / mod_SFH$est$eblup) * 100, 2)
+)
+
+#head(summary_df_spatial,15)
+
+datatable(summary_df_spatial, rownames = FALSE, options = list(
+    pageLength = 10,
+    autoWidth = TRUE)
+)
+
+```
+
+
+```{r}
+ggplot(summary_df_spatial, aes(x = Dir_CV, y = SFH_CV)) +
+  geom_point(size = 2,alpha = 0.75,color = "steelblue"
+    ) + geom_abline(intercept = 0,slope = 1, linetype = "dashed",linewidth = 1,color = "red"
+  ) + labs(
+    title = "Direct vs Spatial Fay–Herriot",
+    x = "Direct CV (%)",
+    y = "Spatial Fay–Herriot CV (%)"
+  ) +
+  theme_minimal(base_size = 13)
+
+```
+
+### Correlation from the Spatial Fay Herriot Model
+
+
+```{r}
+print((mod_SFH$est$fit$spatialcorr)*100)
+
+```
+## SAR Model
+
+```{r}
+
+Xbar_matrix <- as.matrix(cbind(1, final_data$forest_prop))
+
+
+graph0 <- graph_from_adjacency_matrix(W_matrix, mode = "max", weighted = TRUE)
+
+betam_init <- initialfun2(
+  dom     = 1:56, 
+  y       = final_data$TPA, 
+  x       = Xbar_matrix, 
+  index_d = 1, 
+  graph0  = graph0, 
+  lam0    = 0.1
+)
+
+
+```
+
+#### lambda function 
+
+```{R}
+lamvec3 <- 10^seq(-1, 2, length.out = 30)
+print(lamvec3)
+```
+
+### From the code in the SAR Model
+
+```{r}
+# This is the res_a2
+tau_init <- tau_est
+
+final_clust_model <- Est_clustSARAda_area_mst(
+  dom     = 1:56, 
+  y       = final_data$TPA, 
+  x       = Xbar_matrix, 
+  index_d = 1, 
+  vardir  = final_data$TPA_VAR, 
+  graph0  = graph0, 
+  betam0  = betam_init, 
+  tauf    = tau_init,     
+  rhof    = 0.727228,   
+  adjW    = W_matrix, 
+  lamvec  = lamvec3  # Use the tuning vector from your simulation setup
+)
+
+
+```
+
+
+
+```{r}
+
+clust_summary <- data.frame(
+  GEOID      = final_data$fips,
+  TPA_Direct = final_data$TPA,
+  CL_EBLUP   = final_clust_model$area_estm
+)
+
+clust_summary$CL_RMSE <- sqrt((clust_summary$CL_EBLUP - clust_summary$TPA_Direct)^2)
+clust_summary$CL_CV   <- (clust_summary$CL_RMSE / clust_summary$CL_EBLUP) * 100
+
+```
+
+
+
+### final data table for the SAR model
+
+```{r}
+summary_all <- data.frame(
+  GEOID      = final_data$fips,
+  Direct_TPA = round(final_data$TPA, 2),
+  Dir_CV    = round((sqrt(final_data$TPA_VAR) / final_data$TPA) * 100, 2),
+  FH_EBLUP   = round(mod_FH$est$eblup, 2),     
+  SFH_EBLUP  = round(mod_SFH$est$eblup, 2),    
+  CL_EBLUP   = round(final_clust_model$area_estm, 2),
+  Cluster    = final_clust_model$cluster_estm,
+  CL_CV  =  clust_summary$CL_CV ,
+  CL_RMSE     = clust_summary$CL_RMSE
+)
+
+datatable(summary_all, rownames = FALSE, options = list(
+    pageLength = 10,
+    autoWidth = TRUE)
+)
+
+
+
+```
+
+
+```{r}
+ggplot(summary_all, aes(x = Dir_CV, y = CL_CV)) +
+  geom_point(size = 2,alpha = 0.75,color = "steelblue"
+    ) + geom_abline(intercept = 0,slope = 1, linetype = "dashed",linewidth = 1,color = "red"
+  ) + labs(
+    title = "Direct vs SAR",
+    x = "Direct CV (%)",
+    y = "SAR Model (%)"
+  ) +
+  theme_minimal(base_size = 13)
+
+
+```
+
+
+```{r}
+Cluster_table <- table(summary_all$Cluster)
+
+print(Cluster_table)
+
+```
+
+```{r}
+cluster_1_list <- summary_all[summary_all$Cluster == 1, "GEOID"]
+print("Counties in Cluster 1:")
+print(cluster_1_list)
+
+cluster_3_list <- summary_all[summary_all$Cluster == 3, "GEOID"]
+print("Counties in Cluster 3:")
+print(cluster_3_list)
+
+
+```
+
+
+
+```{r}
+
+rmse_plot_data <- tibble(
+  FH_RMSE    = summary_df$FH_RMSE,
+  SFH_RMSE   = summary_df_spatial$SFH_RMSE,
+  SAR_RMSE    = summary_all$CL_RMSE
+) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Model",
+    values_to = "RMSE"
+  )
+
+```
+
+
+```{r}
+ggplot(rmse_plot_data, aes(x = Model, y = RMSE, fill = Model)) +
+  geom_boxplot(alpha = 0.7, outlier.color = "red") +
+  scale_fill_manual(
+    values = c(
+      "FH_RMSE" = "steelblue",
+      "SFH_RMSE" = "forestgreen",
+      "SAR_RMSE" = "orange"
+    ),
+    labels = c("FH", "Spatial FH", "Cluster")
+  ) +
+  labs(
+    title = "Comparison of RMSE Across Models",
+    y = "RMSE",
+    x = "Model"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+
+
+```
+
+
+
+
